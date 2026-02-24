@@ -1,27 +1,27 @@
-FROM rust:alpine as builder
-
-ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
-
-RUN echo "http://dl-cdn.alpinelinux.org/alpine/edge/main" >> /etc/apk/repositories && \
-    apk update && \
-    apk add --no-cache musl-dev git llvm19-dev clang19-static
-
-RUN mkdir /tmp/tempproj && \
-    cd /tmp/tempproj && \
-    cargo init && \
-    cargo add serde && \
-    rm -rf /tmp/tempproj
+FROM rust:1-bookworm AS builder
 
 WORKDIR /app
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    clang \
+    llvm-dev \
+    pkg-config \
+    libssl-dev \
+  && rm -rf /var/lib/apt/lists/*
 
 COPY . .
 
-RUN cargo build --release --bin wark -F cli
+RUN cargo build --release --locked --features cli --bin wark
 
-FROM alpine as runtime
+FROM debian:bookworm-slim AS runtime
 
-WORKDIR /app
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /app/target/release/wark /app/wark
+COPY --from=builder /app/target/release/wark /usr/local/bin/wark
 
-ENTRYPOINT ["/app/wark"]
+ENTRYPOINT ["wark"]
+CMD ["server"]

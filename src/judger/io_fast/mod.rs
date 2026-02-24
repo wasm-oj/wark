@@ -1,11 +1,13 @@
 use super::{Input, Judger, Output};
-use async_trait::async_trait;
-use http_cache_reqwest::{CACacheManager, Cache, CacheMode, HttpCache, MokaManager};
-use reqwest::Client;
-use reqwest_middleware::ClientBuilder;
+use crate::config::{self, RemoteInputCache};
+use http_cache_reqwest::{
+    CACacheManager, Cache, CacheMode, HttpCache, HttpCacheOptions, MokaManager,
+};
+use reqwest_legacy::Client;
+use reqwest_middleware_legacy::ClientBuilder;
 use serde::{Deserialize, Serialize};
 use sha256::digest;
-use std::env;
+use std::path::PathBuf;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FastIOJudgeSpec {
@@ -23,7 +25,6 @@ pub struct FastIOJudgeSpec {
     pub memory: u32,
 }
 
-#[async_trait]
 impl Judger for FastIOJudgeSpec {
     async fn check_spec(&self) -> Result<(), String> {
         if self.cost > 1000000000 {
@@ -54,59 +55,49 @@ impl Judger for FastIOJudgeSpec {
             });
         }
 
-        if let Some(input_url) = &self.input_url {
-            let mut client = ClientBuilder::new(Client::new());
+        let Some(input_url) = &self.input_url else {
+            return Err("Must provide either input or input_url".to_string());
+        };
 
-            match env::var("REMOTE_INPUT_CACHE") {
-                Ok(val) => match val.as_str() {
-                    "true" | "1" | "cacache" => {
-                        client = client.with(Cache(HttpCache {
-                            mode: CacheMode::Default,
-                            manager: CACacheManager::default(),
-                            options: None,
-                        }));
-                    }
-                    "mem" | "moka" => {
-                        client = client.with(Cache(HttpCache {
-                            mode: CacheMode::Default,
-                            manager: MokaManager::default(),
-                            options: None,
-                        }));
-                    }
-                    _ => {}
-                },
-                Err(_) => {
-                    client = client.with(Cache(HttpCache {
-                        mode: CacheMode::Default,
-                        manager: MokaManager::default(),
-                        options: None,
-                    }));
-                }
-            }
+        let mut client = ClientBuilder::new(Client::new());
+        let remote_input_cache = config::get()
+            .map(|config| config.remote_input_cache())
+            .map_err(|err| format!("Invalid configuration: {err}"))?;
 
-            let client = client.build();
+        client = match remote_input_cache {
+            RemoteInputCache::Moka => client.with(Cache(HttpCache {
+                mode: CacheMode::Default,
+                manager: MokaManager::default(),
+                options: HttpCacheOptions::default(),
+            })),
+            RemoteInputCache::Cacache => client.with(Cache(HttpCache {
+                mode: CacheMode::Default,
+                manager: CACacheManager::new(PathBuf::from("http-cache"), false),
+                options: HttpCacheOptions::default(),
+            })),
+            RemoteInputCache::Disabled => client,
+        };
 
-            let mut req = client.get(input_url);
-            if let Some(auth) = &self.input_auth {
-                req = req.header("Authorization", format!("Bearer {}", auth));
-            }
+        let client = client.build();
 
-            info!("Fetching input from {}", input_url);
-            let res = req
-                .send()
-                .await
-                .map_err(|e| format!("Error fetching input: {}", e))?;
-
-            let input = res
-                .text()
-                .await
-                .map_err(|e| format!("Error reading input: {}", e))?;
-            info!("Fetched input from {}", input_url);
-
-            return Ok(Input { stdin: input });
+        let mut req = client.get(input_url);
+        if let Some(auth) = &self.input_auth {
+            req = req.header("Authorization", format!("Bearer {}", auth));
         }
 
-        unreachable!()
+        info!("Fetching input from {}", input_url);
+        let res = req
+            .send()
+            .await
+            .map_err(|e| format!("Error fetching input: {}", e))?;
+
+        let input = res
+            .text()
+            .await
+            .map_err(|e| format!("Error reading input: {}", e))?;
+        info!("Fetched input from {}", input_url);
+
+        Ok(Input { stdin: input })
     }
 
     async fn judge_output(&self, _input: &Input, output: &Output) -> Result<(), String> {

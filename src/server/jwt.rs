@@ -1,4 +1,4 @@
-use crate::config::*;
+use crate::config;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use rocket::request::{self, FromRequest, Request};
 use rocket::serde::json::Json;
@@ -10,8 +10,8 @@ struct Claims {
     exp: usize,
 }
 
-pub fn is_valid_token(token: &str) -> bool {
-    let secret = app_secret();
+pub fn is_valid_token(token: &str) -> Result<bool, config::ConfigError> {
+    let secret = config::app_secret()?;
 
     let validation = Validation::new(Algorithm::HS256);
 
@@ -21,7 +21,7 @@ pub fn is_valid_token(token: &str) -> bool {
         &validation,
     );
 
-    token.is_ok()
+    Ok(token.is_ok())
 }
 
 pub struct Token(());
@@ -36,11 +36,17 @@ impl<'r> FromRequest<'r> for Token {
             return request::Outcome::Error((rocket::http::Status::Unauthorized, ()));
         }
 
-        let key = keys[0];
-        let key = key.to_string();
-        let key = key.replace("Bearer ", "");
+        let Some(key) = keys[0].strip_prefix("Bearer ") else {
+            return request::Outcome::Error((rocket::http::Status::Unauthorized, ()));
+        };
 
-        let valid = is_valid_token(&key);
+        let valid = match is_valid_token(key) {
+            Ok(valid) => valid,
+            Err(err) => {
+                error!("Token validation failed due to invalid config: {err}");
+                return request::Outcome::Error((rocket::http::Status::InternalServerError, ()));
+            }
+        };
 
         if valid {
             request::Outcome::Success(Token(()))

@@ -1,10 +1,11 @@
 use crate::cost::{Cost, CostPoints, get_remaining_points};
 use crate::deterministic_time::use_deterministic_time;
 use crate::memory::LimitingTunables;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
-use wasmer::{BaseTunables, CompilerConfig, Engine, Memory, Pages, Target};
-use wasmer::{Cranelift, Instance, Module, NativeEngineExt, Store};
+use std::time::Duration;
+use wasmer::sys::{BaseTunables, CompilerConfig, Cranelift, NativeEngineExt, Target};
+use wasmer::{Engine, Instance, Memory, Module, Pages, Store};
 use wasmer_types::TrapCode;
 use wasmer_wasix::{Pipe, WasiEnv, WasiError, wasmer_wasix_types};
 
@@ -38,9 +39,88 @@ pub struct RunResult {
 pub enum RunError {
     SpendingLimitExceeded(u64),
     MemoryLimitExceeded(u32),
+    Trap(TrapCode),
+    WasiExit(wasmer_wasix_types::wasi::Errno),
+    UnknownWasiVersion,
+    ThreadExit,
+    DeepSleep,
+    DlSymbolResolutionFailed(String),
     RuntimeError(String),
     CompileError(String),
     IOError(String),
+}
+
+impl RunError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::SpendingLimitExceeded(_) => "SPENDING_LIMIT_EXCEEDED",
+            Self::MemoryLimitExceeded(_) => "MEMORY_LIMIT_EXCEEDED",
+            Self::Trap(_) => "TRAP",
+            Self::WasiExit(_) => "WASI_EXIT",
+            Self::UnknownWasiVersion => "UNKNOWN_WASI_VERSION",
+            Self::ThreadExit => "WASI_THREAD_EXIT",
+            Self::DeepSleep => "WASI_DEEP_SLEEP",
+            Self::DlSymbolResolutionFailed(_) => "WASI_DLSYM_ERROR",
+            Self::RuntimeError(_) => "RUNTIME_ERROR",
+            Self::CompileError(_) => "COMPILE_ERROR",
+            Self::IOError(_) => "IO_ERROR",
+        }
+    }
+}
+
+fn map_wasi_exit(errno: wasmer_wasix_types::wasi::Errno, mem: u32) -> Result<(), RunError> {
+    match errno {
+        wasmer_wasix_types::wasi::Errno::Success => Ok(()),
+        wasmer_wasix_types::wasi::Errno::Toobig => Err(RunError::MemoryLimitExceeded(mem)),
+        _ => Err(RunError::WasiExit(errno)),
+    }
+}
+
+fn map_trap(trap: TrapCode, budget: u64, remaining_budget: CostPoints) -> RunError {
+    match trap {
+        TrapCode::StackOverflow
+        | TrapCode::HeapAccessOutOfBounds
+        | TrapCode::HeapMisaligned
+        | TrapCode::TableAccessOutOfBounds
+        | TrapCode::IndirectCallToNull
+        | TrapCode::BadSignature
+        | TrapCode::IntegerOverflow
+        | TrapCode::IntegerDivisionByZero
+        | TrapCode::BadConversionToInteger
+        | TrapCode::UnalignedAtomic
+        | TrapCode::UncaughtException
+        | TrapCode::UninitializedExnRef
+        | TrapCode::YieldOutsideAsyncContext => RunError::Trap(trap),
+        TrapCode::UnreachableCodeReached => match remaining_budget {
+            CostPoints::Remaining(_) => RunError::Trap(trap),
+            CostPoints::Exhausted => RunError::SpendingLimitExceeded(budget),
+        },
+    }
+}
+
+fn drain_pipe(pipe: &mut Pipe) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    let mut idle_polls = 0_u8;
+
+    loop {
+        match pipe.try_read(&mut buffer) {
+            Some(0) => break,
+            Some(read) => {
+                output.extend_from_slice(&buffer[..read]);
+                idle_polls = 0;
+            }
+            None => {
+                idle_polls = idle_polls.saturating_add(1);
+                if idle_polls >= 5 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    output
 }
 
 pub fn run(request: RunRequest) -> Result<RunResult, RunError> {
@@ -56,11 +136,12 @@ pub fn run(request: RunRequest) -> Result<RunResult, RunError> {
     compiler.push_middleware(metering.clone());
 
     let base = BaseTunables::for_target(&Target::default());
-    let tunables = LimitingTunables::new(base, Pages(mem * 16));
+    let tunables = LimitingTunables::new(base, Pages(mem.saturating_mul(16)));
 
     let mut engine: Engine = compiler.into();
     engine.set_tunables(tunables);
 
+    let wasi_engine = engine.clone();
     let mut store = Store::new(engine);
     let module = Module::new(&store, wasm).map_err(|e| RunError::CompileError(e.to_string()))?;
 
@@ -71,6 +152,7 @@ pub fn run(request: RunRequest) -> Result<RunResult, RunError> {
 
     // Prepare the WASI sandbox environment
     let mut sandbox = WasiEnv::builder("app")
+        .engine(wasi_engine)
         .stdin(Box::new(stdin_reader))
         .stdout(Box::new(stdout_sender))
         .stderr(Box::new(stderr_sender))
@@ -90,13 +172,19 @@ pub fn run(request: RunRequest) -> Result<RunResult, RunError> {
     let instance = Instance::new(&mut store, &module, &imports)
         .map_err(|e| RunError::CompileError(e.to_string()))?;
 
-    *app_memory.lock().unwrap() = Some(
-        instance
-            .exports
-            .get_memory("memory")
-            .expect("should get memory")
-            .clone(),
-    );
+    let guest_memory = instance
+        .exports
+        .get_memory("memory")
+        .map_err(|e| RunError::CompileError(format!("module missing `memory` export: {e}")))?
+        .clone();
+    match app_memory.lock() {
+        Ok(mut lock) => {
+            *lock = Some(guest_memory);
+        }
+        Err(e) => {
+            return Err(RunError::RuntimeError(format!("memory lock poisoned: {e}")));
+        }
+    }
 
     sandbox
         .initialize(&mut store, instance.clone())
@@ -114,59 +202,15 @@ pub fn run(request: RunRequest) -> Result<RunResult, RunError> {
         Ok(_) => {}
         Err(e) => {
             if let Some(trap) = e.clone().to_trap() {
-                match trap {
-                    TrapCode::StackOverflow => {
-                        return Err(RunError::RuntimeError("Stack overflow".to_string()));
+                let remaining_budget = match get_remaining_points(&mut store, &instance) {
+                    Ok(remaining_budget) => remaining_budget,
+                    Err(err) => {
+                        return Err(RunError::RuntimeError(format!(
+                            "failed to read remaining budget after trap {trap:?}: {err}"
+                        )));
                     }
-                    TrapCode::HeapAccessOutOfBounds => {
-                        return Err(RunError::RuntimeError(
-                            "Heap access out of bounds".to_string(),
-                        ));
-                    }
-                    TrapCode::HeapMisaligned => {
-                        return Err(RunError::RuntimeError("Heap misaligned".to_string()));
-                    }
-                    TrapCode::TableAccessOutOfBounds => {
-                        return Err(RunError::RuntimeError(
-                            "Table access out of bounds".to_string(),
-                        ));
-                    }
-                    TrapCode::IndirectCallToNull => {
-                        return Err(RunError::RuntimeError("Indirect call to null".to_string()));
-                    }
-                    TrapCode::BadSignature => {
-                        return Err(RunError::RuntimeError("Bad signature".to_string()));
-                    }
-                    TrapCode::IntegerOverflow => {
-                        return Err(RunError::RuntimeError("Integer overflow".to_string()));
-                    }
-                    TrapCode::IntegerDivisionByZero => {
-                        return Err(RunError::RuntimeError(
-                            "Integer division by zero".to_string(),
-                        ));
-                    }
-                    TrapCode::BadConversionToInteger => {
-                        return Err(RunError::RuntimeError(
-                            "Bad conversion to integer".to_string(),
-                        ));
-                    }
-                    TrapCode::UnreachableCodeReached => {
-                        let remaining_budget = get_remaining_points(&mut store, &instance);
-                        match remaining_budget {
-                            CostPoints::Remaining(_) => {
-                                return Err(RunError::RuntimeError(
-                                    "Unreachable code reached.".to_string(),
-                                ));
-                            }
-                            CostPoints::Exhausted => {
-                                return Err(RunError::SpendingLimitExceeded(budget));
-                            }
-                        };
-                    }
-                    TrapCode::UnalignedAtomic => {
-                        return Err(RunError::RuntimeError("Unaligned atomic".to_string()));
-                    }
-                }
+                };
+                return Err(map_trap(trap, budget, remaining_budget));
             }
 
             let wasi_error = e.downcast::<WasiError>();
@@ -174,24 +218,20 @@ pub fn run(request: RunRequest) -> Result<RunResult, RunError> {
                 Ok(wasi_error) => match wasi_error {
                     WasiError::Exit(exit) => {
                         let errno: wasmer_wasix_types::wasi::Errno = exit.into();
-                        match errno {
-                            wasmer_wasix_types::wasi::Errno::Success => {}
-                            wasmer_wasix_types::wasi::Errno::Toobig => {
-                                return Err(RunError::MemoryLimitExceeded(mem));
-                            }
-                            _ => {
-                                return Err(RunError::RuntimeError(format!(
-                                    "Exited with errno {}",
-                                    errno
-                                )));
-                            }
-                        }
+                        map_wasi_exit(errno, mem)?;
                     }
                     WasiError::UnknownWasiVersion => {
-                        return Err(RunError::RuntimeError("Unknown WASI version".to_string()));
+                        return Err(RunError::UnknownWasiVersion);
                     }
-                    WasiError::ThreadExit => todo!(),
-                    WasiError::DeepSleep(_deep_sleep_work) => todo!(),
+                    WasiError::ThreadExit => {
+                        return Err(RunError::ThreadExit);
+                    }
+                    WasiError::DeepSleep(_) => {
+                        return Err(RunError::DeepSleep);
+                    }
+                    WasiError::DlSymbolResolutionFailed(symbol) => {
+                        return Err(RunError::DlSymbolResolutionFailed(symbol));
+                    }
                 },
                 Err(e) => {
                     return Err(RunError::RuntimeError(e.to_string()));
@@ -199,13 +239,17 @@ pub fn run(request: RunRequest) -> Result<RunResult, RunError> {
             }
         }
     }
-    sandbox.on_exit(&mut store, None);
+    sandbox.on_exit(
+        &mut store,
+        Some(wasmer_wasix_types::wasi::Errno::Success.into()),
+    );
 
     // Check the instruction count
-    let remaining_budget = get_remaining_points(&mut store, &instance);
+    let remaining_budget = get_remaining_points(&mut store, &instance)
+        .map_err(|err| RunError::RuntimeError(format!("failed to read remaining budget: {err}")))?;
     let cost = match remaining_budget {
         CostPoints::Remaining(remaining) => budget - remaining,
-        CostPoints::Exhausted => unreachable!(),
+        CostPoints::Exhausted => return Err(RunError::SpendingLimitExceeded(budget)),
     };
 
     // Check the memory usage
@@ -215,34 +259,28 @@ pub fn run(request: RunRequest) -> Result<RunResult, RunError> {
         .memories()
         .map(|pair| pair.1.clone())
         .collect();
-    let memory = memories.pop().unwrap().ty(&store);
-    let max_mem = (memory.minimum.0 + 15) / 16;
+    let memory = memories
+        .pop()
+        .ok_or_else(|| RunError::RuntimeError("Module exports no memory".to_string()))?
+        .ty(&store);
+    let max_mem = memory.minimum.0.div_ceil(16);
     if max_mem > mem {
-        unreachable!();
+        return Err(RunError::MemoryLimitExceeded(mem));
     }
 
-    drop(sandbox);
+    let operations = match metering.operation_counts.lock() {
+        Ok(lock) => lock.clone(),
+        Err(e) => {
+            return Err(RunError::RuntimeError(format!(
+                "operation counter lock poisoned: {e}"
+            )));
+        }
+    };
     drop(instance);
-    drop(module);
     drop(store);
 
-    // Read the stdout and stderr
-    let stdout = {
-        let mut buf = Vec::new();
-        stdout_reader
-            .read_to_end(&mut buf)
-            .map_err(|e| RunError::IOError(e.to_string()))?;
-        buf
-    };
-    let stderr = {
-        let mut buf = Vec::new();
-        stderr_reader
-            .read_to_end(&mut buf)
-            .map_err(|e| RunError::IOError(e.to_string()))?;
-        buf
-    };
-
-    let operations = metering.operation_counts.lock().unwrap().clone();
+    let stdout = drain_pipe(&mut stdout_reader);
+    let stderr = drain_pipe(&mut stderr_reader);
 
     Ok(RunResult {
         cost,

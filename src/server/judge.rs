@@ -1,5 +1,5 @@
 use super::jwt;
-use crate::judger::{Input, JudgeSpec, Judger, Output};
+use crate::judger::{JudgeSpec, Judger, Output};
 use crate::run::{self, RunRequest};
 use base64::Engine;
 use base64::engine::general_purpose;
@@ -9,7 +9,6 @@ use rocket::serde::{
     json::{Error, Json},
 };
 use rocket::tokio::task;
-use std::fmt::Debug;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(crate = "rocket::serde")]
@@ -40,6 +39,7 @@ pub struct JudgeResult {
     memory: Option<u32>,
     message: Option<String>,
     exception: Option<JudgeException>,
+    code: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -47,6 +47,32 @@ pub struct JudgeResult {
 pub struct JudgeResults {
     results: Vec<JudgeResult>,
     error: Option<String>,
+    code: Option<String>,
+}
+
+fn top_level_error(code: impl Into<String>, error: impl Into<String>) -> Json<JudgeResults> {
+    Json(JudgeResults {
+        results: vec![],
+        error: Some(error.into()),
+        code: Some(code.into()),
+    })
+}
+
+fn result_error(
+    code: impl Into<String>,
+    exception: JudgeException,
+    message: Option<String>,
+    cost: Option<u64>,
+    memory: Option<u32>,
+) -> JudgeResult {
+    JudgeResult {
+        success: false,
+        cost,
+        memory,
+        message,
+        exception: Some(exception),
+        code: Some(code.into()),
+    }
 }
 
 #[post("/judge", format = "json", data = "<submission>")]
@@ -57,12 +83,12 @@ pub async fn judge(
     info!("Received judge request");
     let submission = match submission {
         Ok(submission) => submission.into_inner(),
-        Err(e) => {
-            info!("Bad judge request: {}", e);
-            return Json(JudgeResults {
-                results: vec![],
-                error: Some(format!("Invalid submission. Error parsing JSON: {}", e)),
-            });
+        Err(err) => {
+            info!("Bad judge request: {err}");
+            return top_level_error(
+                "INVALID_SUBMISSION_JSON",
+                format!("Invalid submission. Error parsing JSON: {err}"),
+            );
         }
     };
 
@@ -70,10 +96,10 @@ pub async fn judge(
         Ok(wasm) => wasm.into_boxed_slice(),
         Err(_) => {
             info!("Bad judge request: invalid base64 encoding");
-            return Json(JudgeResults {
-                results: vec![],
-                error: Some("Invalid submission. Error decoding base64.".to_string()),
-            });
+            return top_level_error(
+                "INVALID_WASM_BASE64",
+                "Invalid submission. Error decoding base64.",
+            );
         }
     };
 
@@ -83,14 +109,10 @@ pub async fn judge(
             let client = Client::new();
             match client.post(&callback).json(&result).send().await {
                 Ok(res) => {
-                    println!(
-                        "Callback sent successfully. {} ({})",
-                        res.status(),
-                        &callback
-                    );
+                    info!("Callback sent successfully. {} ({callback})", res.status());
                 }
-                Err(e) => {
-                    println!("Error sending callback. {} ({})", e, &callback);
+                Err(err) => {
+                    error!("Error sending callback. {err} ({callback})");
                 }
             }
         });
@@ -98,131 +120,111 @@ pub async fn judge(
         Json(JudgeResults {
             results: vec![],
             error: None,
+            code: None,
         })
     } else {
-        let result = run_specs(wasm, submission.specs).await;
-        Json(result)
+        Json(run_specs(wasm, submission.specs).await)
+    }
+}
+
+async fn run_single_spec(wasm: Box<[u8]>, spec: JudgeSpec) -> JudgeResult {
+    if let Err(err) = spec.check_spec().await {
+        return result_error("SPEC_INVALID", JudgeException::Spec(err), None, None, None);
+    }
+
+    let input = match spec.make_input().await {
+        Ok(input) => input,
+        Err(err) => {
+            return result_error("INPUT_ERROR", JudgeException::Input(err), None, None, None);
+        }
+    };
+    let stdin = input.stdin.clone();
+    let (cost_limit, memory_limit) = spec.limits();
+
+    let execution = match task::spawn_blocking(move || {
+        run::run(RunRequest {
+            wasm,
+            budget: cost_limit,
+            mem: memory_limit,
+            input: stdin,
+        })
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            return result_error(
+                "TASK_JOIN_ERROR",
+                JudgeException::Execution("Task join failed".to_string()),
+                Some(err.to_string()),
+                None,
+                None,
+            );
+        }
+    };
+
+    match execution {
+        Ok(result) => {
+            let output = Output {
+                stdout: String::from_utf8_lossy(&result.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&result.stderr).into_owned(),
+            };
+
+            if let Err(err) = spec.judge_output(&input, &output).await {
+                return result_error(
+                    "OUTPUT_MISMATCH",
+                    JudgeException::Output(err),
+                    None,
+                    Some(result.cost),
+                    Some(result.memory),
+                );
+            }
+
+            JudgeResult {
+                success: true,
+                cost: Some(result.cost),
+                memory: Some(result.memory),
+                message: None,
+                exception: None,
+                code: None,
+            }
+        }
+        Err(err) => result_error(
+            err.code(),
+            JudgeException::Execution(err.code().to_string()),
+            Some(format!("{err:?}")),
+            None,
+            None,
+        ),
     }
 }
 
 pub async fn run_specs(wasm: Box<[u8]>, specs: Vec<JudgeSpec>) -> JudgeResults {
-    let mut tasks = Vec::new();
-
+    let mut tasks = Vec::with_capacity(specs.len());
     for spec in specs {
         let wasm = wasm.clone();
-        let task = task::spawn(async move {
-            let check = spec.check_spec().await;
-            if let Err(e) = check {
-                return (Err(e), Err("".to_string()), None);
-            }
-
-            let input = spec.make_input().await;
-            if let Err(e) = input {
-                return (Ok(spec), Err(e), None);
-            }
-            let input = input.unwrap();
-            let stdin = input.stdin.clone();
-
-            let (cost_limit, memory_limit) = spec.limits();
-
-            let task = task::spawn_blocking(move || {
-                info!("Running judge for spec: {:?}", spec);
-                let result = run::run(RunRequest {
-                    wasm,
-                    budget: cost_limit,
-                    mem: memory_limit,
-                    input: stdin,
-                });
-                info!("Judge finished for spec: {:?}", spec);
-                (Ok(spec), Ok(input), Some(result))
-            });
-
-            task.await.unwrap()
-        });
-        tasks.push(task);
+        tasks.push(task::spawn(
+            async move { run_single_spec(wasm, spec).await },
+        ));
     }
 
-    let mut results = Vec::new();
-
+    let mut results = Vec::with_capacity(tasks.len());
     for task in tasks {
-        let (spec, input, result) = task.await.unwrap();
-        if let Err(e) = spec {
-            results.push(JudgeResult {
-                success: false,
-                cost: None,
-                memory: None,
-                message: None,
-                exception: Some(JudgeException::Spec(e)),
-            });
-            continue;
-        }
-        let spec = spec.unwrap();
-
-        if let Err(e) = input {
-            results.push(JudgeResult {
-                success: false,
-                cost: None,
-                memory: None,
-                message: None,
-                exception: Some(JudgeException::Input(e)),
-            });
-            continue;
-        }
-        let input = input.unwrap();
-
-        let result = result.unwrap();
-
-        match result {
-            Ok(result) => {
-                let success = spec
-                    .judge_output(
-                        &Input { stdin: input.stdin },
-                        &Output {
-                            stdout: String::from_utf8(result.stdout).unwrap(),
-                            stderr: String::from_utf8(result.stderr).unwrap(),
-                        },
-                    )
-                    .await;
-                if let Err(e) = success {
-                    results.push(JudgeResult {
-                        success: false,
-                        cost: Some(result.cost),
-                        memory: Some(result.memory),
-                        message: None,
-                        exception: Some(JudgeException::Output(e)),
-                    });
-                    continue;
-                }
-
-                results.push(JudgeResult {
-                    success: true,
-                    cost: Some(result.cost),
-                    memory: Some(result.memory),
-                    message: None,
-                    exception: None,
-                });
-            }
-            Err(e) => {
-                let exception = match e {
-                    run::RunError::SpendingLimitExceeded(_) => "SLE",
-                    run::RunError::MemoryLimitExceeded(_) => "MLE",
-                    run::RunError::RuntimeError(_) => "RE",
-                    run::RunError::CompileError(_) => "CE",
-                    run::RunError::IOError(_) => "IOE",
-                };
-                results.push(JudgeResult {
-                    success: false,
-                    cost: None,
-                    memory: None,
-                    message: None,
-                    exception: Some(JudgeException::Execution(exception.to_string())),
-                });
-            }
+        match task.await {
+            Ok(result) => results.push(result),
+            Err(err) => results.push(result_error(
+                "TASK_JOIN_ERROR",
+                JudgeException::Execution("Task join failed".to_string()),
+                Some(err.to_string()),
+                None,
+                None,
+            )),
         }
     }
 
     JudgeResults {
         results,
         error: None,
+        code: None,
     }
 }

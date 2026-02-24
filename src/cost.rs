@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use wasmer::sys::{FunctionMiddleware, MiddlewareError, MiddlewareReaderState, ModuleMiddleware};
 use wasmer::wasmparser::{BlockType as WpTypeOrFuncType, Operator};
 use wasmer::{
-    AsStoreMut, ExportIndex, FunctionMiddleware, GlobalInit, GlobalType, Instance,
-    LocalFunctionIndex, MiddlewareError, MiddlewareReaderState, ModuleMiddleware, Mutability, Type,
+    AsStoreMut, ExportIndex, GlobalInit, GlobalType, Instance, LocalFunctionIndex, Mutability, Type,
 };
 use wasmer_types::{GlobalIndex, ModuleInfo};
 
@@ -96,8 +96,16 @@ impl fmt::Debug for Cost {
 impl ModuleMiddleware for Cost {
     /// Generates a `FunctionMiddleware` for a given function.
     fn generate_function_middleware(&self, _: LocalFunctionIndex) -> Box<dyn FunctionMiddleware> {
+        let global_indexes = match self.global_indexes.lock() {
+            Ok(lock) => lock.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let Some(global_indexes) = global_indexes else {
+            panic!("Cost middleware global indexes are not initialized");
+        };
+
         Box::new(FunctionCost {
-            global_indexes: self.global_indexes.lock().unwrap().clone().unwrap(),
+            global_indexes,
             accumulated_cost: 0,
             operation_counts: self.operation_counts.clone(),
         })
@@ -105,7 +113,10 @@ impl ModuleMiddleware for Cost {
 
     /// Transforms a `ModuleInfo` struct in-place. This is called before application on functions begins.
     fn transform_module_info(&self, module_info: &mut ModuleInfo) -> Result<(), MiddlewareError> {
-        let mut global_indexes = self.global_indexes.lock().unwrap();
+        let mut global_indexes = match self.global_indexes.lock() {
+            Ok(lock) => lock,
+            Err(poisoned) => poisoned.into_inner(),
+        };
 
         if global_indexes.is_some() {
             panic!(
@@ -443,8 +454,11 @@ impl FunctionMiddleware for FunctionCost {
 
         // Add 1 to the count of the current operator, do static analysis
         let x = format!("{:?}", operator);
-        let name = x.split_whitespace().next().unwrap();
-        let mut operation_counts = self.operation_counts.lock().unwrap();
+        let name = x.split_whitespace().next().unwrap_or("UNKNOWN");
+        let mut operation_counts = match self.operation_counts.lock() {
+            Ok(lock) => lock,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         operation_counts
             .entry(name.to_string())
             .and_modify(|counter| *counter += 1)
@@ -492,26 +506,37 @@ impl FunctionMiddleware for FunctionCost {
     }
 }
 
-pub fn get_remaining_points(ctx: &mut impl AsStoreMut, instance: &Instance) -> CostPoints {
+pub fn get_remaining_points(
+    ctx: &mut impl AsStoreMut,
+    instance: &Instance,
+) -> Result<CostPoints, String> {
     let exhausted: i32 = instance
         .exports
         .get_global("compilet_cost_points_exhausted")
-        .expect("Can't get `compilet_cost_points_exhausted` from Instance")
+        .map_err(|err| {
+            format!("failed to get `compilet_cost_points_exhausted` from instance: {err}")
+        })?
         .get(ctx)
         .try_into()
-        .expect("`compilet_cost_points_exhausted` from Instance has wrong type");
+        .map_err(|err| {
+            format!("`compilet_cost_points_exhausted` has wrong type in instance: {err:?}")
+        })?;
 
     if exhausted > 0 {
-        return CostPoints::Exhausted;
+        return Ok(CostPoints::Exhausted);
     }
 
     let points = instance
         .exports
         .get_global("compilet_cost_remaining_points")
-        .expect("Can't get `compilet_cost_remaining_points` from Instance")
+        .map_err(|err| {
+            format!("failed to get `compilet_cost_remaining_points` from instance: {err}")
+        })?
         .get(ctx)
         .try_into()
-        .expect("`compilet_cost_remaining_points` from Instance has wrong type");
+        .map_err(|err| {
+            format!("`compilet_cost_remaining_points` has wrong type in instance: {err:?}")
+        })?;
 
-    CostPoints::Remaining(points)
+    Ok(CostPoints::Remaining(points))
 }
