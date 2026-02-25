@@ -16,6 +16,45 @@ cargo install wark
 docker run --rm -p 33000:33000 jacoblincool/wark server
 ```
 
+## Web (WASI in Browser)
+
+WARK supports browser builds with the `web` feature on `wasm32`.
+
+Build the Rust library:
+
+```bash
+cargo build --target wasm32-unknown-unknown --features web --lib
+```
+
+Generate browser bindings:
+
+```bash
+cargo install -f wasm-bindgen-cli --version 0.2.113
+wasm-bindgen \
+  --target web \
+  --out-dir web/pkg \
+  target/wasm32-unknown-unknown/debug/wark.wasm
+```
+
+JavaScript usage:
+
+```javascript
+import { run_wasi } from "./web/pkg/wark.js";
+
+const response = run_wasi(new Uint8Array(wasmBytes), 1_000_000n, 64, "");
+console.log(response);
+```
+
+Web backend notes:
+
+- WASI execution works in browser builds.
+- Budget metering is unified across native and browser builds through wasm instrumentation.
+- Metering uses a weighted opcode table (for example `mul > add > local.get`).
+- Metering budget must be `<= 9,223,372,036,854,775,807` (`i64::MAX`).
+- Memory limit validation is enforced from observed linear-memory pages after execution.
+- `operations` currently returns an empty map.
+- For untrusted modules, execute `run_wasi` in a Web Worker to avoid freezing the UI thread.
+
 ## Configuration
 
 WARK now uses strict typed configuration loading at startup.
@@ -125,6 +164,7 @@ Request:
 ```bash
 cargo test --all-features --all-targets
 cargo test --no-default-features --all-targets
+cargo check --target wasm32-unknown-unknown --features web --lib
 ```
 
 The repository now includes unit, integration, and property tests across runtime, config, CLI, judger, and HTTP routes.
@@ -157,4 +197,5 @@ cargo clippy --all-features --all-targets -- -D warnings
 cargo test --all-features --all-targets
 cargo test --no-default-features --all-targets
 cargo bench --all-features -- --list
+cargo check --target wasm32-unknown-unknown --features web --lib
 ```

@@ -44,8 +44,69 @@ fn random_fixture_output_is_deterministic() {
     let first = run_fixture("random.wasm", 1_000_000_000, 64, "").expect("first run must succeed");
     let second =
         run_fixture("random.wasm", 1_000_000_000, 64, "").expect("second run must succeed");
+    assert_eq!(first.cost, second.cost);
     assert_eq!(first.stdout, second.stdout);
     assert_eq!(first.stderr, second.stderr);
+}
+
+#[test]
+fn random_fixture_reports_non_zero_metered_cost() {
+    let result = run_fixture("random.wasm", 1_000_000_000, 64, "").expect("run should succeed");
+    assert!(result.cost > 0);
+}
+
+#[test]
+fn weighted_metering_charges_mul_more_than_add() {
+    let add_wasm = wat::parse_str(
+        r#"(module
+            (type $exit_t (func (param i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (type $exit_t)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                i32.const 1
+                i32.const 2
+                i32.add
+                drop
+            )
+        )"#,
+    )
+    .expect("add wat should compile");
+    let mul_wasm = wat::parse_str(
+        r#"(module
+            (type $exit_t (func (param i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (type $exit_t)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                i32.const 1
+                i32.const 2
+                i32.mul
+                drop
+            )
+        )"#,
+    )
+    .expect("mul wat should compile");
+
+    let add = run_in_runtime(RunRequest {
+        wasm: add_wasm.into_boxed_slice(),
+        budget: 1_000_000,
+        mem: 64,
+        input: String::new(),
+    })
+    .expect("add run should succeed");
+    let mul = run_in_runtime(RunRequest {
+        wasm: mul_wasm.into_boxed_slice(),
+        budget: 1_000_000,
+        mem: 64,
+        input: String::new(),
+    })
+    .expect("mul run should succeed");
+
+    assert!(
+        mul.cost > add.cost,
+        "mul cost ({}) should be greater than add cost ({})",
+        mul.cost,
+        add.cost
+    );
 }
 
 #[test]
@@ -138,6 +199,28 @@ fn successful_run_cost_stays_within_budget() {
     let budget = 50_000_000;
     let result = run_fixture("random.wasm", budget, 64, "").expect("run should succeed");
     assert!(result.cost <= budget);
+}
+
+#[test]
+fn zero_budget_triggers_spending_limit() {
+    let error =
+        run_fixture("random.wasm", 0, 64, "").expect_err("zero budget should fail metering");
+    match error {
+        RunError::SpendingLimitExceeded(limit) => assert_eq!(limit, 0),
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn budget_above_i64_range_is_rejected() {
+    let error = run_fixture("empty.wasm", (i64::MAX as u64) + 1, 64, "")
+        .expect_err("budget above i64 range must fail");
+    match error {
+        RunError::RuntimeError(message) => {
+            assert!(message.contains("exceeds metering range (i64::MAX)"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
 }
 
 #[test]
