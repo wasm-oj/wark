@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 
@@ -21,7 +20,7 @@ pub enum JudgeSpec {
     IOFast(io_fast::FastIOJudgeSpec),
 }
 
-#[async_trait]
+#[allow(async_fn_in_trait)]
 pub trait Judger: Debug {
     async fn check_spec(&self) -> Result<(), String>;
     async fn make_input(&self) -> Result<Input, String>;
@@ -29,7 +28,6 @@ pub trait Judger: Debug {
     fn limits(&self) -> (u64, u32);
 }
 
-#[async_trait]
 impl Judger for JudgeSpec {
     async fn check_spec(&self) -> Result<(), String> {
         match self {

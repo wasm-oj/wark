@@ -1,14 +1,16 @@
 pub mod config;
-pub mod cost;
 mod deterministic_time;
-mod memory;
-mod random;
+mod meter;
 pub mod read;
 pub mod run;
 
 pub use run::{RunError, RunRequest, RunResult, run};
 
-getrandom::register_custom_getrandom!(random::deterministic_random);
+#[cfg(not(target_arch = "wasm32"))]
+mod memory;
+
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
+pub mod web;
 
 #[cfg(feature = "cli")]
 pub mod cli;

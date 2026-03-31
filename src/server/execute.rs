@@ -1,5 +1,5 @@
 use super::jwt;
-use crate::config::*;
+use crate::config;
 use crate::run;
 use crate::run::RunRequest;
 use base64::{Engine as _, engine::general_purpose};
@@ -28,6 +28,19 @@ pub struct ExecutionResult {
     stdout: Option<String>,
     stderr: Option<String>,
     message: Option<String>,
+    code: Option<String>,
+}
+
+fn error_result(code: impl Into<String>, message: impl Into<String>) -> Json<ExecutionResult> {
+    Json(ExecutionResult {
+        success: false,
+        cost: None,
+        memory: None,
+        stdout: None,
+        stderr: None,
+        message: Some(message.into()),
+        code: Some(code.into()),
+    })
 }
 
 // Define a Rocket route to handle incoming code submissions
@@ -39,51 +52,30 @@ pub async fn execute(
     let submission = match submission {
         Ok(submission) => submission.into_inner(),
         Err(e) => {
-            let message = format!("Invalid submission. Error parsing JSON: {}", e);
-            return Json(ExecutionResult {
-                success: false,
-                cost: None,
-                memory: None,
-                stdout: None,
-                stderr: None,
-                message: Some(message),
-            });
+            return error_result(
+                "INVALID_SUBMISSION_JSON",
+                format!("Invalid submission. Error parsing JSON: {e}"),
+            );
         }
     };
 
-    if submission.cost > max_cost() {
-        return Json(ExecutionResult {
-            success: false,
-            cost: None,
-            memory: None,
-            stdout: None,
-            stderr: None,
-            message: Some("Invalid cost limit".to_string()),
-        });
+    let config = match config::get() {
+        Ok(config) => config,
+        Err(err) => return error_result("CONFIG_ERROR", err.to_string()),
+    };
+
+    if submission.cost > config.max_cost() {
+        return error_result("INVALID_COST_LIMIT", "Invalid cost limit");
     }
 
-    if submission.memory > max_memory() {
-        return Json(ExecutionResult {
-            success: false,
-            cost: None,
-            memory: None,
-            stdout: None,
-            stderr: None,
-            message: Some("Invalid memory limit".to_string()),
-        });
+    if submission.memory > config.max_memory() {
+        return error_result("INVALID_MEMORY_LIMIT", "Invalid memory limit");
     }
 
     let wasm = match general_purpose::STANDARD.decode(submission.wasm.as_bytes()) {
         Ok(wasm) => wasm.into_boxed_slice(),
         Err(_) => {
-            return Json(ExecutionResult {
-                success: false,
-                cost: None,
-                memory: None,
-                stdout: None,
-                stderr: None,
-                message: Some("Invalid wasm".to_string()),
-            });
+            return error_result("INVALID_WASM_BASE64", "Invalid wasm");
         }
     };
 
@@ -96,30 +88,21 @@ pub async fn execute(
         })
     });
 
-    let result = handle.await.unwrap();
+    let result = match handle.await {
+        Ok(result) => result,
+        Err(err) => return error_result("TASK_JOIN_ERROR", err.to_string()),
+    };
 
     match result {
-        Ok(result) => {
-            Json(ExecutionResult {
-                success: true,
-                cost: Some(result.cost),
-                memory: Some(result.memory),
-                stdout: Some(String::from_utf8(result.stdout).unwrap_or(
-                    "Failed to decode stdout, it may contain invalid UTF-8".to_string(),
-                )),
-                stderr: Some(String::from_utf8(result.stderr).unwrap_or(
-                    "Failed to decode stderr, it may contain invalid UTF-8".to_string(),
-                )),
-                message: None,
-            })
-        }
-        Err(err) => Json(ExecutionResult {
-            success: false,
-            cost: None,
-            memory: None,
-            stdout: None,
-            stderr: None,
-            message: Some(format!("{:?}", err)),
+        Ok(result) => Json(ExecutionResult {
+            success: true,
+            cost: Some(result.cost),
+            memory: Some(result.memory),
+            stdout: Some(String::from_utf8_lossy(&result.stdout).into_owned()),
+            stderr: Some(String::from_utf8_lossy(&result.stderr).into_owned()),
+            message: None,
+            code: None,
         }),
+        Err(err) => error_result(err.code(), format!("{err:?}")),
     }
 }

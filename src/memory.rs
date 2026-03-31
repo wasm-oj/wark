@@ -1,10 +1,11 @@
 // Adapted from: https://github.com/wasmerio/wasmer/blob/master/examples/tunables_limit_memory.rs
 use std::ptr::NonNull;
 
-use wasmer::{
-    MemoryType, Pages, TableType, Tunables,
-    vm::{self, MemoryError, MemoryStyle, TableStyle, VMMemoryDefinition, VMTableDefinition},
+use wasmer::sys::{
+    Tunables,
+    vm::{self, VMMemoryDefinition, VMTableDefinition},
 };
+use wasmer::{MemoryError, MemoryStyle, MemoryType, Pages, TableStyle, TableType};
 
 /// A custom tunables that allows you to set a memory limit.
 ///

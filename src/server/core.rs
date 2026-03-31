@@ -3,11 +3,11 @@ use super::execute;
 use super::judge;
 use super::jwt;
 use super::version;
-use crate::config::*;
+use crate::config;
 use rocket::Build;
 use rocket::Config;
 use rocket::Rocket;
-use rocket::data::ByteUnit;
+use rocket::data::ToByteUnit;
 use rocket::serde::{Deserialize, Serialize, json::Json};
 use std::net::Ipv4Addr;
 
@@ -36,14 +36,14 @@ fn info() -> Json<ServerInfo> {
 }
 
 /// Get the Rocket instance
-pub fn rocket() -> Rocket<Build> {
-    let json_limit: ByteUnit = "10MB".parse().unwrap();
-    let limits = Config::default().limits.limit("json", json_limit);
+pub fn rocket() -> Result<Rocket<Build>, config::ConfigError> {
+    let app_config = config::init()?;
+    let limits = Config::default().limits.limit("json", 10.mebibytes());
 
     let server = rocket::build()
         .configure(Config {
             address: Ipv4Addr::new(0, 0, 0, 0).into(),
-            port: server_port(),
+            port: app_config.server_port(),
             limits,
             ..Config::default()
         })
@@ -55,8 +55,8 @@ pub fn rocket() -> Rocket<Build> {
     let server = server.attach(version::fairing());
 
     if cfg!(debug_assertions) {
-        server
+        Ok(server)
     } else {
-        server.attach(compress::fairing())
+        Ok(server.attach(compress::fairing()))
     }
 }

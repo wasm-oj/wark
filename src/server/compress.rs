@@ -21,20 +21,24 @@ pub fn fairing() -> AdHoc {
             }
 
             // Encode the response.
-            let compressed: Vec<u8> = {
-                let body = res.body_mut().take();
-                let mut compressor = GzipEncoder::with_quality(
-                    io::BufReader::new(body),
-                    async_compression::Level::Best,
-                );
+            let mut body = res.body_mut().take();
+            let mut raw = Vec::new();
+            if let Err(err) = io::copy(&mut body, &mut raw).await {
+                error!("Failed to read response body for compression: {err}");
+                res.set_sized_body(raw.len(), Cursor::new(raw));
+                return;
+            }
 
-                let mut out = Vec::new();
-                io::copy(&mut compressor, &mut out)
-                    .await
-                    .expect("Failed to compress response");
-
-                out
-            };
+            let mut compressor = GzipEncoder::with_quality(
+                io::BufReader::new(Cursor::new(raw.as_slice())),
+                async_compression::Level::Best,
+            );
+            let mut compressed = Vec::new();
+            if let Err(err) = io::copy(&mut compressor, &mut compressed).await {
+                error!("Failed to compress response body: {err}");
+                res.set_sized_body(raw.len(), Cursor::new(raw));
+                return;
+            }
 
             // Set the response's body and headers.
             res.set_header(Header::new("Content-Encoding", "gzip"));
